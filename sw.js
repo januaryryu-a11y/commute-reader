@@ -1,5 +1,5 @@
-// 通勤聽書 offline worker: keeps the app shell on the phone so it opens without a connection.
-const CACHE = 'commute-reader-v1';
+// 通勤聽書 offline worker: keeps the app on the phone so it opens without a connection.
+const CACHE = 'commute-reader-v2';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 
 self.addEventListener('install', e => {
@@ -14,20 +14,21 @@ self.addEventListener('activate', e => {
   );
 });
 
-// Serve from the cache first; refresh the cached copy in the background so updates arrive on the next launch.
+// The page itself: try the network first (so updates show up right away), fall back to the saved copy when offline.
+// Icons and the manifest: saved copy first.
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
-  const key = req.mode === 'navigate' ? './index.html' : req;
-  e.respondWith(
-    caches.open(CACHE).then(async c => {
-      const hit = await c.match(key, { ignoreSearch: true });
-      const net = fetch(req).then(r => {
-        if (r && r.ok) c.put(key, r.clone());
-        return r;
-      }).catch(() => null);
-      if (hit) { e.waitUntil(net); return hit; }
-      return (await net) || new Response('離線中，請連上網路後再開一次。', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-    })
-  );
+  if (req.mode === 'navigate') {
+    e.respondWith((async () => {
+      const c = await caches.open(CACHE);
+      try {
+        const r = await Promise.race([fetch(req), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 4000))]);
+        if (r && r.ok) { c.put('./index.html', r.clone()); return r; }
+      } catch (err) {}
+      return (await c.match('./index.html')) || new Response('離線中，請連上網路後再開一次。', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    })());
+    return;
+  }
+  e.respondWith(caches.open(CACHE).then(async c => (await c.match(req, { ignoreSearch: true })) || fetch(req).then(r => { if (r && r.ok) c.put(req, r.clone()); return r; })));
 });

@@ -109,10 +109,12 @@ button,select,input{font:inherit}button{cursor:pointer;-webkit-tap-highlight-col
 .bt i{display:block;height:4px;background:var(--rule);border-radius:2px;overflow:hidden;margin:5px 0 3px}.bt em{display:block;height:100%;background:var(--red)}
 .del{font-size:13px;color:var(--mute);background:none;border:0;padding:0 8px;min-width:48px;border-radius:8px}
 .del[data-arm]{color:#fff;background:var(--red)}
+.usage{margin:10px 2px 0;font-size:13px;color:var(--mute)}
 </style>
 <h2>我的書架</h2>
-<label class="drop" id="drop"><input type="file" id="file" accept=".epub,application/epub+zip" multiple><b>加入 EPUB 電子書</b><span>可一次選多本。書只存在這支手機裡，不會上傳到任何地方。</span></label>
+<label class="drop" id="drop"><input type="file" id="file" accept=".epub,.zip,application/epub+zip,application/zip" multiple><b>加入 EPUB 或有聲書</b><span>EPUB 會即時朗讀；用轉檔工具做好的有聲書（.zip）可以關螢幕聽。書只存在這支手機裡，不會上傳。</span></label>
 <ul class="books" id="books"></ul>
+<p class="usage" id="usage"></p>
 </section>
 
 <section class="ctl" id="ctl">
@@ -145,7 +147,7 @@ button,select,input{font:inherit}button{cursor:pointer;-webkit-tap-highlight-col
 <div class="opts">
 <label class="opt"><span>語速<b id="rateV">1.0×</b></span><input type="range" id="rate" min="0.5" max="2" step="0.1" value="1"></label>
 <label class="opt"><span>睡眠計時<b id="sleepV"></b></span><select id="sleep"><option value="">關閉</option><option value="15">15 分鐘後暫停</option><option value="30">30 分鐘後暫停</option><option value="45">45 分鐘後暫停</option><option value="60">60 分鐘後暫停</option><option value="ch">本章念完暫停</option></select></label>
-<label class="opt full"><span>聲音</span><select id="voice"></select></label>
+<label class="opt full" id="voiceWrap"><span>聲音</span><select id="voice"></select></label>
 <label class="opt full" id="engWrap" hidden><span>語音來源</span><select id="engine"><option value="sys">手機內建（可離線）</option><option value="claude">Claude 語音（需連網）</option></select></label>
 </div>
 <p class="msg" id="msg" role="status" aria-live="polite"></p>
@@ -172,7 +174,7 @@ button,select,input{font:inherit}button{cursor:pointer;-webkit-tap-highlight-col
 .mini b,.mini span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.mini b{font-size:14px}.mini span{font-size:13px;opacity:.85}
 </style>
 <div class="rhead"><h2 id="rTitle"></h2><div class="rbtn"><button id="fsDn" aria-label="縮小字級">A−</button><button id="fsUp" aria-label="放大字級">A+</button><button id="locate">回到目前句</button></div></div>
-<p class="hint">點任一句，就從那裡開始念。</p>
+<p class="hint" id="hint">點任一句，就從那裡開始念。</p>
 <div class="text" id="text"></div>
 </main>
 </div>
@@ -200,7 +202,7 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 const LS={get(k,d){try{const v=localStorage.getItem('ep.'+k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{v==null?localStorage.removeItem('ep.'+k):localStorage.setItem('ep.'+k,JSON.stringify(v))}catch(e){}}};
 let msgT=0;
 function msg(t,keep){$('msg').textContent=t||'';clearTimeout(msgT);if(t&&!keep)msgT=setTimeout(()=>{$('msg').textContent=''},7000)}
-const S={book:null,id:'',ch:0,i:0,playing:false,gen:0,cu:null,cuT:0,cBusy:false,span:null,touchT:0,
+const S={book:null,id:'',mode:'tts',ch:0,i:0,playing:false,cueTok:0,gen:0,cu:null,cuT:0,cBusy:false,span:null,touchT:0,
   rate:+LS.get('rate',1)||1,voice:LS.get('voice',''),cvoice:LS.get('cvoice',''),engine:LS.get('engine','sys'),sleepEnd:0,sleepCh:false,fs:+LS.get('fs',19)||19};
 let errN=0;
 
@@ -335,9 +337,41 @@ async function parseEpub(buf){
 
 /* ---------- storage (one browser only) ---------- */
 let dbP=null,dbWarned=false;
-function idb(){return dbP||(dbP=new Promise((res,rej)=>{try{const r=indexedDB.open('epub-player',1);r.onupgradeneeded=()=>r.result.createObjectStore('books',{keyPath:'id'});r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}catch(e){rej(e)}}))}
-async function tx(mode,fn){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction('books',mode),r=fn(t.objectStore('books'));t.oncomplete=()=>res(r&&r.result);t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error)})}
-const dbAll=()=>tx('readonly',s=>s.getAll()),dbPut=b=>tx('readwrite',s=>s.put(b)),dbDel=id=>tx('readwrite',s=>s.delete(id));
+function idb(){return dbP||(dbP=new Promise((res,rej)=>{try{const r=indexedDB.open('epub-player',2);r.onupgradeneeded=()=>{const d=r.result;if(!d.objectStoreNames.contains('books'))d.createObjectStore('books',{keyPath:'id'});if(!d.objectStoreNames.contains('audio'))d.createObjectStore('audio')};r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}catch(e){rej(e)}}))}
+async function tx(store,mode,fn){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction(store,mode),r=fn(t.objectStore(store));t.oncomplete=()=>res(r&&r.result);t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error)})}
+const dbAll=()=>tx('books','readonly',s=>s.getAll()),dbPut=b=>tx('books','readwrite',s=>s.put(b)),dbDel=id=>tx('books','readwrite',s=>s.delete(id));
+const audPut=(k,b)=>tx('audio','readwrite',s=>s.put(b,k)),audGet=k=>tx('audio','readonly',s=>s.get(k)),audDel=(id,n)=>tx('audio','readwrite',s=>{for(let k=0;k<n;k++)s.delete(id+'#'+k)});
+
+/* ---------- audiobook package (.zip from the converter, stored entries) ---------- */
+async function readZip(file){
+  const tail=Math.min(file.size,66000),dv=new DataView(await file.slice(file.size-tail).arrayBuffer());
+  let eo=-1;for(let i=dv.byteLength-22;i>=0;i--)if(dv.getUint32(i,true)===0x06054b50){eo=i;break}
+  if(eo<0)throw new Error('不是有效的 zip 檔');
+  const n=dv.getUint16(eo+10,true),cs=dv.getUint32(eo+12,true),co=dv.getUint32(eo+16,true);
+  const cd=new DataView(await file.slice(co,co+cs).arrayBuffer()),dec=new TextDecoder(),out={};
+  for(let k=0,p=0;k<n;k++){
+    if(cd.getUint32(p,true)!==0x02014b50)throw new Error('zip 檔內容損壞');
+    const meth=cd.getUint16(p+10,true),size=cd.getUint32(p+20,true),nl=cd.getUint16(p+28,true),xl=cd.getUint16(p+30,true),cl=cd.getUint16(p+32,true),lho=cd.getUint32(p+42,true);
+    const name=dec.decode(new Uint8Array(cd.buffer,cd.byteOffset+p+46,nl));p+=46+nl+xl+cl;
+    if(meth!==0)throw new Error('這個 zip 被重新壓縮過，請直接使用轉檔工具產生的檔案');
+    const lh=new DataView(await file.slice(lho,lho+30).arrayBuffer()),st=lho+30+lh.getUint16(26,true)+lh.getUint16(28,true);
+    out[name]=file.slice(st,st+size);
+  }
+  return out;
+}
+async function addAudio(f){
+  const z=await readZip(f);
+  if(!z['book.json'])throw new Error('這個 zip 不是轉檔工具做出來的有聲書');
+  const m=JSON.parse(await z['book.json'].text());
+  if(m.format!=='commute-reader-audiobook'||!Array.isArray(m.chapters)||!m.chapters.length)throw new Error('有聲書格式不對');
+  const id='mp3|'+f.name+'|'+f.size,n=m.chapters.length;
+  try{for(let k=0;k<n;k++){const b=z[m.chapters[k].file];if(!b)throw new Error(`缺少第 ${k+1} 章的聲音檔`);msg(`正在存入《${m.title}》第 ${k+1}/${n} 章…`,true);await audPut(id+'#'+k,new Blob([b],{type:'audio/mpeg'}))}}
+  catch(e){try{await audDel(id,n)}catch(x){}throw/quota/i.test(e&&e.name||'')?new Error('手機空間不足'):e}
+  const cv=m.cover&&z[m.cover];
+  return{id,kind:'audio',title:m.title||f.name.replace(/\.zip$/i,''),author:m.author||'',voice:m.voice||'',added:Date.now(),
+    cover:cv?new Blob([cv],{type:/png$/i.test(m.cover)?'image/png':'image/jpeg'}):null,chapters:m.chapters.map(c=>({title:c.title,s:c.s,paras:c.paras,t:c.t,dur:c.dur}))};
+}
+const audioBook=r=>({title:r.title,author:r.author,audio:true,cover:null,ch:r.chapters.map(c=>({...c,chars:c.s.join('').length}))});
 
 /* ---------- demo book ---------- */
 const DEMO=[
@@ -353,13 +387,24 @@ function renderLib(){
   const arr=[...lib.values()].sort((a,b)=>(b.rec.added||0)-(a.rec.added||0));
   $('books').innerHTML=arr.map(({rec,url})=>{
     const pct=Math.round(+LS.get('pct.'+rec.id,0)||0),on=S.id===rec.id;
-    return`<li class="${on?'on':''}"><button class="open" data-open="${esc(rec.id)}">${url?`<img src="${esc(url)}" alt="">`:`<span class="ph">${esc((rec.title||'書')[0])}</span>`}<span class="bt"><b>${esc(rec.title||'未命名')}</b><small>${esc(rec.author||'')}</small><i><em style="width:${pct}%"></em></i><small>${pct?`已聽 ${pct}%`:'尚未開始'}${on?' · 目前這本':''}</small></span></button>${rec.id==='demo'?'':`<button class="del" data-del="${esc(rec.id)}" aria-label="從書架移除">移除</button>`}</li>`}).join('');
+    return`<li class="${on?'on':''}"><button class="open" data-open="${esc(rec.id)}">${url?`<img src="${esc(url)}" alt="">`:`<span class="ph">${esc((rec.title||'書')[0])}</span>`}<span class="bt"><b>${esc(rec.title||'未命名')}</b><small>${esc(rec.author||'')}</small><i><em style="width:${pct}%"></em></i><small>${rec.kind==='audio'?'MP3 有聲書':rec.id==='demo'?'示範':'即時朗讀'} · ${pct?`已聽 ${pct}%`:'尚未開始'}${on?' · 目前這本':''}</small></span></button>${rec.id==='demo'?'':`<button class="del" data-del="${esc(rec.id)}" aria-label="從書架移除">移除</button>`}</li>`}).join('');
+  try{navigator.storage.estimate().then(e=>{$('usage').textContent=e&&e.usage>5e6?`書架上的書共佔用約 ${e.usage>1e9?(e.usage/1e9).toFixed(1)+' GB':Math.round(e.usage/1e6)+' MB'}`:''}).catch(()=>{})}catch(e){}
 }
 async function addFiles(fs){
   let lastId=null,ok=0;const errs=[];
   for(const f of fs){
-    const name=f.name.replace(/\.epub$/i,'');
-    if(!/\.epub$/i.test(f.name)){errs.push(`${f.name} 不是 EPUB 檔`);continue}
+    const name=f.name.replace(/\.(epub|zip)$/i,'');
+    if(/\.zip$/i.test(f.name)){
+      msg(`正在讀取有聲書《${name}》…`,true);
+      try{
+        const rec=await addAudio(f),old=lib.get(rec.id);if(old&&old.url)URL.revokeObjectURL(old.url);
+        await dbPut(rec);
+        lib.set(rec.id,{rec,book:audioBook(rec),url:rec.cover?URL.createObjectURL(rec.cover):''});
+        lastId=rec.id;ok++;
+      }catch(e){errs.push(`《${name}》加入失敗：${e&&e.message||e}`)}
+      continue;
+    }
+    if(!/\.epub$/i.test(f.name)){errs.push(`${f.name} 不是 EPUB 或有聲書檔`);continue}
     msg(`正在讀取《${name}》…`,true);
     try{
       const buf=await f.arrayBuffer(),book=await parseEpub(buf),id=f.name+'|'+f.size;
@@ -377,6 +422,8 @@ async function addFiles(fs){
 async function openBook(id){
   const e=lib.get(id);if(!e)return;
   if(S.playing)pause();
+  if(S.mode==='audio')unloadAudio();
+  if(!e.book&&e.rec.kind==='audio')e.book=audioBook(e.rec);
   if(!e.book){
     msg(`正在打開《${e.rec.title}》…`,true);
     try{e.book=await parseEpub(await e.rec.file.arrayBuffer())}catch(err){msg('打不開這本書：'+(err&&err.message||err),true);return}
@@ -384,19 +431,22 @@ async function openBook(id){
   }
   const b=e.book;
   if(!b.off){let a=0;b.off=b.ch.map(c=>{const o=a;a+=c.chars;return o});b.total=a||1}
-  S.id=id;S.book=b;LS.set('last',id);
+  S.id=id;S.book=b;S.mode=b.audio?'audio':'tts';LS.set('last',id);
+  $('voiceWrap').hidden=S.mode==='audio';$('engWrap').hidden=S.mode==='audio'||!tts;
+  msMeta();
+  $('hint').textContent=S.mode==='audio'?'點任一句，就從那裡開始播。關掉螢幕也會繼續播。':'點任一句，就從那裡開始念。';
   $('cov').innerHTML=e.url?`<img src="${esc(e.url)}" alt="">`:`<span>${esc(id==='demo'?'聽':(e.rec.title||'書')[0])}</span>`;
   $('bkTitle').textContent=e.rec.title||b.title;$('bkAuthor').textContent=e.rec.author||'';
   $('stations').innerHTML=b.ch.map((c,k)=>`<li><button data-ch="${k}" title="${esc(c.title)}"><i></i><span>${esc(c.title)}</span></button></li>`).join('');
   const p=LS.get('pos.'+id,null)||{ch:0,i:0};
-  openCh(Math.min(Math.max(0,p.ch|0),b.ch.length-1),p.i|0);
+  openCh(Math.min(Math.max(0,p.ch|0),b.ch.length-1),p.i|0,p.t);
   renderLib();
 }
 
 /* ---------- chapter & position ---------- */
 const cur=()=>S.book.ch[S.ch];
 const fmt=m=>m<1?'不到 1 分':m<60?Math.round(m)+' 分':Math.floor(m/60)+' 小時 '+Math.round(m%60)+' 分';
-function openCh(c,i){
+function openCh(c,i,t){
   S.ch=c;const ch=cur();
   if(!ch.pre){let a=0;ch.pre=ch.s.map(x=>{const o=a;a+=x.length;return o})}
   $('text').innerHTML=ch.paras.map(p=>{const tg=p.hd?'h3':'p';return`<${tg}>${p.i.map(k=>`<span data-i="${k}">${esc(ch.s[k])}</span>`).join('')}</${tg}>`}).join('');
@@ -407,6 +457,7 @@ function openCh(c,i){
   const L=$('stations');[...L.children].forEach((li,k)=>{li.className=k<c?'past':k===c?'here':''});
   const h=L.children[c];if(h)L.scrollTo({left:h.offsetLeft-L.clientWidth/2+h.offsetWidth/2,behavior:'smooth'});
   S.span=null;S.touchT=0;setCur(Math.max(0,Math.min(i,ch.s.length-1)),true);
+  if(S.mode==='audio'){msMeta();cue(t!=null?t:ch.t[S.i]).then(ok=>{if(ok&&S.playing)au.play().catch(playErr)})}
 }
 function setCur(i,instant){
   const ch=cur();S.i=i;
@@ -414,11 +465,66 @@ function setCur(i,instant){
   const box=$('text');S.span=box.querySelector(`[data-i="${i}"]`);
   if(S.span){S.span.classList.add('on');if(Date.now()-S.touchT>6000)box.scrollTo({top:S.span.offsetTop-box.clientHeight*0.35,behavior:instant?'auto':'smooth'})}
   $('seek').value=i;
-  const cpm=260*S.rate,pct=Math.floor((S.book.off[S.ch]+ch.pre[i])/S.book.total*100);
+  const pct=Math.floor((S.book.off[S.ch]+ch.pre[i])/S.book.total*100);
+  const left=S.mode==='audio'?(ch.dur-ch.t[i])/60/S.rate:(ch.chars-ch.pre[i])/(260*S.rate);
   $('posTxt').textContent=`第 ${i+1} / ${ch.s.length} 句`;
-  $('leftTxt').textContent=`本章約剩 ${fmt((ch.chars-ch.pre[i])/cpm)} · 全書 ${pct}%`;
+  $('leftTxt').textContent=`本章${S.mode==='audio'?'':'約'}剩 ${fmt(left)} · 全書 ${pct}%`;
   $('mCh').textContent=ch.title;$('mS').textContent=ch.s[i];
-  LS.set('pos.'+S.id,{ch:S.ch,i});LS.set('pct.'+S.id,pct);
+  LS.set('pos.'+S.id,S.mode==='audio'?{ch:S.ch,i,t:ch.t[i]}:{ch:S.ch,i});LS.set('pct.'+S.id,pct);
+}
+
+/* ---------- MP3 audiobook player (keeps playing with the screen off) ---------- */
+const au=new Audio();au.preload='auto';
+let auUrl='',auKey='',lastSave=0,lastPos=0;
+const MS=navigator.mediaSession||null;
+async function cue(t){
+  const tok=++S.cueTok,key=S.id+'#'+S.ch;
+  if(auKey!==key){
+    let b=null;try{b=await audGet(key)}catch(e){}
+    if(tok!==S.cueTok)return false;
+    if(!b){msg('找不到這一章的聲音檔，請重新加入這本有聲書',true);return false}
+    if(auUrl)URL.revokeObjectURL(auUrl);
+    auUrl=URL.createObjectURL(b);auKey=key;S.cueing=true;au.src=auUrl;
+    await new Promise(r=>{if(au.readyState>=1)return r();au.addEventListener('loadedmetadata',r,{once:true});au.addEventListener('error',r,{once:true})});
+    S.cueing=false;
+    if(tok!==S.cueTok)return false;
+  }
+  au.defaultPlaybackRate=au.playbackRate=S.rate;
+  if(t!=null&&isFinite(t))try{au.currentTime=Math.max(0,t)}catch(e){}
+  return true;
+}
+function unloadAudio(){S.cueTok++;try{au.pause();au.removeAttribute('src');au.load()}catch(e){}if(auUrl)URL.revokeObjectURL(auUrl);auUrl='';auKey=''}
+function playErr(e){if(e&&e.name==='AbortError')return;S.playing=false;updPlay();msg('無法播放：'+(e&&e.message||e),true)}
+function msMeta(){
+  if(!MS)return;
+  try{
+    if(S.mode!=='audio'){MS.metadata=null;return}
+    const e=lib.get(S.id);
+    MS.metadata=new MediaMetadata({title:cur().title,artist:S.book.author||'',album:S.book.title||'',artwork:e&&e.url?[{src:e.url,sizes:'512x512',type:e.rec.cover&&e.rec.cover.type||'image/jpeg'}]:[]});
+  }catch(x){}
+}
+function seekBy(sec){if(S.mode==='audio'&&auKey)au.currentTime=Math.max(0,Math.min((au.duration||0)-0.3,au.currentTime+sec))}
+au.addEventListener('timeupdate',()=>{
+  if(S.mode!=='audio'||!S.book||auKey!==S.id+'#'+S.ch)return;
+  const t=cur().t,x=au.currentTime+0.05;let lo=0,hi=t.length-1;
+  while(lo<hi){const m=(lo+hi+1)>>1;if(t[m]<=x)lo=m;else hi=m-1}
+  if(lo!==S.i)setCur(lo);
+  const now=Date.now();
+  if(now-lastSave>5000){lastSave=now;LS.set('pos.'+S.id,{ch:S.ch,i:S.i,t:au.currentTime})}
+  if(MS&&MS.setPositionState&&now-lastPos>1000&&isFinite(au.duration)){lastPos=now;try{MS.setPositionState({duration:au.duration,playbackRate:au.playbackRate,position:Math.min(au.currentTime,au.duration)})}catch(e){}}
+});
+au.addEventListener('play',()=>{if(S.mode==='audio'&&!S.playing){S.playing=true;updPlay()}});
+au.addEventListener('pause',()=>{if(S.mode!=='audio'||au.ended||S.cueing)return;LS.set('pos.'+S.id,{ch:S.ch,i:S.i,t:au.currentTime});if(S.playing){S.playing=false;updPlay()}});
+au.addEventListener('ended',()=>{
+  if(S.mode!=='audio')return;
+  if(S.sleepCh){S.sleepCh=false;$('sleep').value='';updSleep();return pause('本章播完了，已暫停')}
+  if(S.ch+1<S.book.ch.length){S.playing=true;openCh(S.ch+1,0,0)}else{pause('全書播完了');LS.set('pos.'+S.id,{ch:S.ch,i:S.i,t:0})}
+});
+au.addEventListener('error',()=>{if(S.mode==='audio'&&au.getAttribute('src')){S.playing=false;updPlay();msg('這一章的聲音檔無法播放',true)}});
+if(MS){
+  const h={play:()=>play(),pause:()=>pause(),previoustrack:()=>$('bPrevCh').click(),nexttrack:()=>$('bNextCh').click(),
+    seekbackward:d=>seekBy(-((d&&d.seekOffset)||15)),seekforward:d=>seekBy((d&&d.seekOffset)||30),seekto:d=>{if(S.mode==='audio'&&d&&d.seekTime!=null)au.currentTime=d.seekTime}};
+  for(const k in h)try{MS.setActionHandler(k,h[k])}catch(x){}
 }
 
 /* ---------- speech engines ---------- */
@@ -491,15 +597,26 @@ function updPlay(){
   const h=S.playing?'#i-pause':'#i-play',l=S.playing?'暫停':'播放';
   for(const b of [$('bPlay'),$('mPlay')]){b.querySelector('use').setAttribute('href',h);b.setAttribute('aria-label',l)}
   $('np').classList.toggle('live',S.playing);
+  if(MS)try{MS.playbackState=S.mode==='audio'?(S.playing?'playing':'paused'):'none'}catch(e){}
 }
 function play(){
   if(!S.book)return;
+  if(S.mode==='audio'){
+    S.playing=true;msg('');updPlay();
+    if(auKey===S.id+'#'+S.ch&&au.readyState>=1){au.defaultPlaybackRate=au.playbackRate=S.rate;au.play().catch(playErr)}
+    else cue(cur().t[S.i]).then(ok=>{if(ok&&S.playing)au.play().catch(playErr)});
+    return;
+  }
   if(S.engine==='sys'&&!synth)return msg('這個瀏覽器不支援朗讀，請改用手機的 Chrome 或 Safari 開啟',true);
   S.playing=true;errN=0;msg('');updPlay();wake();restart();
 }
-function pause(m){S.playing=false;stopEngine();updPlay();unwake();if(m)msg(m,true)}
-function jump(i){setCur(i);if(S.playing)restart()}
-function jumpCh(c,i=0){if(!S.book||c<0||c>=S.book.ch.length)return;openCh(c,i);if(S.playing)restart()}
+function pause(m){S.playing=false;if(S.mode==='audio')au.pause();else stopEngine();updPlay();unwake();if(m)msg(m,true)}
+function jump(i){
+  setCur(i);
+  if(S.mode==='audio'){if(auKey===S.id+'#'+S.ch&&au.readyState>=1)au.currentTime=cur().t[i];else cue(cur().t[i]);return}
+  if(S.playing)restart();
+}
+function jumpCh(c,i=0){if(!S.book||c<0||c>=S.book.ch.length)return;openCh(c,i);if(S.playing&&S.mode!=='audio')restart()}
 function setEngine(e){S.engine=e;LS.set('engine',e);$('engine').value=e;renderVoices()}
 
 /* ---------- sleep timer ---------- */
@@ -507,7 +624,7 @@ function updSleep(){$('sleepV').textContent=S.sleepEnd?`剩 ${Math.max(1,Math.ce
 $('sleep').onchange=e=>{const v=e.target.value;S.sleepCh=v==='ch';S.sleepEnd=v&&v!=='ch'?Date.now()+v*60000:0;updSleep()};
 setInterval(()=>{
   if(S.sleepEnd){if(Date.now()>=S.sleepEnd){S.sleepEnd=0;$('sleep').value='';if(S.playing)pause('睡眠計時到了，已暫停')}updSleep()}
-  if(S.playing&&S.engine==='sys'&&S.cu&&!synth.speaking&&!synth.pending&&document.visibilityState==='visible'&&Date.now()-S.cuT>3000){S.cu=null;advance()}
+  if(S.playing&&S.mode==='tts'&&S.engine==='sys'&&S.cu&&!synth.speaking&&!synth.pending&&document.visibilityState==='visible'&&Date.now()-S.cuT>3000){S.cu=null;advance()}
 },1000);
 
 /* ---------- events ---------- */
@@ -527,7 +644,7 @@ const setFs=v=>{S.fs=Math.min(30,Math.max(14,v));$('text').style.setProperty('--
 $('fsDn').onclick=()=>setFs(S.fs-1);$('fsUp').onclick=()=>setFs(S.fs+1);
 $('rate').value=S.rate;$('rateV').textContent=S.rate.toFixed(1)+'×';
 $('rate').oninput=e=>{S.rate=+e.target.value;$('rateV').textContent=S.rate.toFixed(1)+'×';LS.set('rate',S.rate)};
-$('rate').onchange=()=>{if(S.book)setCur(S.i);if(!S.playing)return;if(S.engine==='claude'&&tts){try{tts.setRate(Math.min(1.5,Math.max(.7,S.rate)))}catch(e){}}else restart()};
+$('rate').onchange=()=>{if(S.book)setCur(S.i);if(S.mode==='audio'){au.defaultPlaybackRate=au.playbackRate=S.rate;return}if(!S.playing)return;if(S.engine==='claude'&&tts){try{tts.setRate(Math.min(1.5,Math.max(.7,S.rate)))}catch(e){}}else restart()};
 $('voice').onchange=e=>{if(S.engine==='claude'){S.cvoice=e.target.value;LS.set('cvoice',S.cvoice)}else{S.voice=e.target.value;LS.set('voice',S.voice)}if(S.playing)restart()};
 $('engine').onchange=e=>{const was=S.playing;stopEngine();setEngine(e.target.value);if(was)restart()};
 $('libBtn').onclick=()=>{const open=$('lib').hidden;setLib(open);if(open)$('lib').scrollIntoView({block:'nearest'})};
@@ -542,7 +659,9 @@ $('books').onclick=async e=>{
     const id=d.dataset.del;
     if(!d.dataset.arm){d.dataset.arm='1';d.textContent='確定移除？';setTimeout(()=>{if(d.isConnected){delete d.dataset.arm;d.textContent='移除'}},3000);return}
     const en=lib.get(id);if(en&&en.url)URL.revokeObjectURL(en.url);
-    lib.delete(id);try{await dbDel(id)}catch(x){}LS.set('pos.'+id,null);LS.set('pct.'+id,null);
+    if(S.id===id&&S.mode==='audio')unloadAudio();
+    lib.delete(id);try{await dbDel(id)}catch(x){}
+    if(en&&en.rec.kind==='audio')try{await audDel(id,en.rec.chapters.length)}catch(x){}LS.set('pos.'+id,null);LS.set('pct.'+id,null);
     if(S.id===id)await openBook('demo');
     renderLib();return msg('已從書架移除');
   }
@@ -553,7 +672,7 @@ document.addEventListener('keydown',e=>{
   if(/INPUT|SELECT|TEXTAREA|BUTTON/.test(e.target.tagName))return;
   if(e.key===' '){e.preventDefault();toggle()}else if(e.key==='ArrowRight')$('bFwd').click();else if(e.key==='ArrowLeft')$('bBack').click();
 });
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&S.playing){wake();if(S.engine==='sys'&&synth&&!synth.speaking&&!synth.pending)restart()}});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&S.playing&&S.mode==='tts'){wake();if(S.engine==='sys'&&synth&&!synth.speaking&&!synth.pending)restart()}});
 const miniObs=new IntersectionObserver(es=>{$('mini').hidden=es[0].isIntersecting||innerWidth>=960});
 miniObs.observe(document.querySelector('.tp'));
 if(synth){synth.addEventListener?.('voiceschanged',renderVoices);setTimeout(renderVoices,600);setTimeout(renderVoices,2000)}
